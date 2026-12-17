@@ -1,4 +1,5 @@
-// Test harness for main.mjs: writes /input/tN.in, runs node main.mjs tN, compares /output/tN.out.
+// Harness for main.mjs: writes /input/tN.in, runs node main.mjs tN,
+// compares /output/tN.out byte for byte. 24 cases + a 200k-row perf check.
 import { writeFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
@@ -41,7 +42,7 @@ cases.forEach(([name, input, expected], i) => {
   if (!ok) console.log(`  input:    ${JSON.stringify(input)}\n  expected: ${JSON.stringify(expected)}\n  got:      ${JSON.stringify(got)}`);
 });
 
-// Perf sanity: 200k rows, ~50% dupes.
+// Perf sanity: 200k rows, half of them duplicates.
 const rows = ['h'];
 for (let i = 0; i < 200000; i++) rows.push(`row${i % 100000},v${i % 100000}`);
 writeFileSync('/input/big.in', rows.join('\n') + '\n');
