@@ -19,6 +19,14 @@ const cases = [
   ['quoted commas are just line text', 'h\n"a,b",1\n"a,b",1\n"a,b",2\n', 'h\n"a,b",1\n"a,b",2\n'],
   ['only a newline', '\n', ''],
   ['mixed LF and CRLF', 'h\n1\r\n1\n2\r\n', 'h\n1\n2\n'],
+  ['BOM rides on header unchanged', '\ufeffh\n1\n1\n', '\ufeffh\n1\n'],
+  ['header-only CRLF', 'h\r\n', 'h\n'],
+  ['header text as data row thrice kept once', 'h\nh\nh\nh\n', 'h\nh\n'],
+  ['trailing spaces distinct rows', 'h\na\na \na  \na\n', 'h\na\na \na  \n'],
+  ['only header plus trailing empty line', 'h\n\n', 'h\n'],
+  ['two newlines: one empty header line', '\n\n', '\n'],
+  ['unicode rows dedupe whole-line', 'h\n\u4e2d\u6587\n\u4e2d\u6587\n\u65e5\u672c\n', 'h\n\u4e2d\u6587\n\u65e5\u672c\n'],
+  ['quoted newline stays line text', 'h\n"a\n"a\n', 'h\n"a\n'],
 ];
 
 let pass = 0;
