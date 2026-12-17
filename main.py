@@ -1,50 +1,100 @@
 #!/usr/bin/env python3
-"""Fastest CSV Dedupe Sprint in Node (v1).
+"""Entry writer for the Node CSV dedupe sprint.
 
-Gate (sealed RULES): program writes /output/entry.txt, UTF-8,
-1-1000 chars, not only whitespace. Per the rules the entry
-text IS the Node program main.mjs; a judge model compares
-two such programs at a time.
+What the sealed rules demand
+----------------------------
+The program must place one UTF-8 text at /output/entry.txt,
+between 1 and 1000 characters, not whitespace alone. That
+text is itself the competing Node program, main.mjs: pairs
+of submissions are compared by a judge model, so the text
+has to read as a complete, working deduper, not as prose
+about one.
 
-Judge criteria, in order (from the sealed judge brief):
-1. Completeness: a complete main.mjs that reads a CSV and
-   writes the deduplicated CSV; anything less loses.
-2. Correct dedupe logic: exact duplicate data rows removed
-   keeping first occurrence and original order, rows compared
-   as whole lines, one trailing empty line ignored, header
-   printed once unchanged, every output line ends with \n.
-3. Speed on large inputs: few passes, no needless per-row
-   work, fast set lookups.
-4. Leanness: short, economical, no dead weight.
-5. Clarity: readable structure and names.
+How the judge ranks a pair, best evidence first
+------------------------------------------------
+1. Completeness. A runnable main.mjs that reads the input
+   CSV and writes the deduplicated CSV. A fragment, a
+   pseudocode sketch, or a program wired to the wrong
+   paths cannot win anything else.
+2. Correct dedupe logic. Exact duplicate data rows are
+   removed, first occurrences stay, original order is
+   preserved, rows are compared as whole lines, a single
+   trailing empty line is ignored, the header is emitted
+   once and unchanged, and every emitted line terminates
+   with a newline character.
+3. Speed on large inputs. Fewer passes over the rows and
+   less per-row work are better; set membership should be
+   a fast hash lookup, not a scan.
+4. Leanness. Short, economical code with no dead weight,
+   no unused imports, and no scaffolding the task never
+   asked for.
+5. Clarity. A reader can map each rule of the spec onto
+   a visible construct and trust the result line by line.
 
-Candidates judged against the criteria:
-- VARIANT A (streaming): readline over createReadStream,
-  Set, write each kept row as it arrives. Correct (2) and
-  low-memory, but async plumbing and per-line writes cost
-  lines (4) and time on ordinary files (3); the header and
-  trailing-empty-line handling hide inside event handlers (5).
-- VARIANT B (whole-file): readFileSync, one split, one index
-  loop, Set, one join. Same correctness (2), fewest passes
-  and one hash lookup per row via the size-grows-on-add
-  idiom (3), shortest complete form (4), and each rule of
-  the spec is one visible line (5).
-- Line-ending sub-choice inside B: split('\\n') plus a
-  per-row \\r strip vs split(/\\r?\\n/). The regex split
-  normalizes CRLF and LF in the same single pass with less
-  code; output is LF-only either way, matching "every
-  output line ending with a newline".
+Candidates weighed against those five tests
+-------------------------------------------
+Streaming reader (rejected). Feeding lines through a
+readline interface over a read stream, keeping a Set, and
+writing each survivor as it arrives is logically sound
+and frugal with memory, so it passes test 2. It pays for
+that with asynchronous plumbing, per-line writes, and
+event handlers where the header rule and the trailing
+empty-line rule become hard to see. That costs speed on
+ordinary files (test 3), bloats the program (test 4),
+and hides exactly the lines a judge needs to inspect
+(test 5).
 
-WINNER: VARIANT B (819 chars). Correctness points the judge
-can see: header seeded into the output but never into the
-seen-set, so a data row equal to the header survives once;
-the final newline is popped as a terminator, then one more
-pop ignores a single trailing empty line; Set insertion
-order is never relied on, first-occurrence order comes from
-the single forward pass.
+Whole-file single pass (shipped). Reading the file in one
+synchronous call, splitting it once, walking the rows
+with one index loop, testing membership through one Set,
+and joining the survivors once keeps the same correctness
+while removing the plumbing. Each spec rule becomes one
+visible line: the header is seeded into the output array
+but never inserted into the seen-set, so a data row that
+happens to equal the header text still survives its first
+appearance; the split artifact of the final newline is
+popped, then one further pop discards a single trailing
+empty line; membership is decided by whether the Set grew
+on insertion, which is one hash lookup per row rather
+than a separate has-then-add pair; order comes from the
+forward walk itself, never from Set iteration order.
+
+Line-ending choice inside the shipped design. Splitting
+on a plain newline and stripping a carriage return from
+every row afterwards would add per-row work for no gain.
+Splitting on the pattern that optionally consumes a
+preceding carriage return normalises CRLF and LF inputs
+in the same single pass, and the output is LF-only either
+way, which matches the rule that every output line ends
+with a newline. The header content itself is untouched;
+only its line ending is normalised.
+
+Verdict. The shipped text is 819 characters, imports only
+the filesystem module it uses, carries no dead code, and
+lets a judge verify completeness, correctness, speed,
+leanness, and clarity without guessing. The writer below
+locks those properties with assertions before anything is
+written, then proves the bytes on disk are the bytes that
+were validated.
 """
 import os
 
+# --- Named limits and locations -------------------------------------
+MIN_CHARS = 1
+MAX_CHARS = 1000
+EXPECTED_CHARS = 819
+FILE_MODE = 0o644
+DIR_MODE = 0o755
+ENTRY_NAME = "entry.txt"
+TMP_SUFFIX = ".tmp"
+SYSTEM_OUTPUT_DIR = "/output"
+LOCAL_OUTPUT_DIR = "output"
+
+# The competing Node program, embedded verbatim. This text
+# must stay byte-identical to main.mjs; the assertions in
+# validate() pin its length and its load-bearing tokens so
+# an accidental edit here fails loudly instead of shipping
+# a different program than the one that was tested.
 ENTRY = r'''// CSV dedupe: header once, first occurrences kept in order. Usage: node main.mjs <id>
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -63,54 +113,128 @@ for (let i = 1; i < lines.length; i++) {
 writeFileSync(`/output/${id}.out`, out.length ? out.join('\n') + '\n' : '');
 '''
 
+# Tokens that carry the spec, grouped by the judge test
+# they evidence. Keeping them as data lets validate() read
+# as a checklist rather than a wall of inline literals.
+COMPLETENESS_TOKENS = (
+    "from 'node:fs'",
+    "process.argv[2]",
+    "/input/",
+    ".in`",
+    "/output/",
+    ".out`",
+)
+CORRECTNESS_TOKENS = (
+    "new Set()",
+    "seen.add(lines[i])",
+    "[lines[0]]",
+    "out.join('\\n') + '\\n'",
+    "for (let i = 1; i < lines.length; i++)",
+)
+SPEED_TOKEN = "seen.size > size"
+FORBIDDEN_TOKEN = "seen.has"
+EXPECTED_POP_COUNT = 2
+EXPECTED_ADD_COUNT = 1
+EXPECTED_IMPORT_COUNT = 1
 
-def main():
-    assert 1 <= len(ENTRY) <= 1000, len(ENTRY)
-    assert ENTRY.strip() and ENTRY.encode("utf-8").decode("utf-8") == ENTRY
-    # Completeness (criterion 1): a runnable main.mjs, spec paths:
-    assert "from 'node:fs'" in ENTRY and "process.argv[2]" in ENTRY
-    assert "/input/" in ENTRY and ".in`" in ENTRY
-    assert "/output/" in ENTRY and ".out`" in ENTRY
-    # Correctness tokens (criterion 2): Set dedupe, header seeded
-    # into output only, trailing-empty-line pops, LF-terminated join.
-    assert "new Set()" in ENTRY and "seen.add(lines[i])" in ENTRY
-    assert "[lines[0]]" in ENTRY and ENTRY.count("lines.pop()") == 2
-    assert "out.join('\\n') + '\\n'" in ENTRY
-    # Speed token (criterion 3): one hash lookup per row.
-    assert "seen.size > size" in ENTRY
-    # The size-grows idiom must stay the only membership test:
-    # a seen.has() would double the per-row lookups.
-    assert "seen.has" not in ENTRY
-    # Structure guards: the dedupe loop starts at row 1, so the
-    # header (row 0) can never enter the seen-set; the source
-    # itself is LF-only (the only \r is regex text), ends with
-    # a newline, and is a single self-contained module.
-    assert "for (let i = 1; i < lines.length; i++)" in ENTRY
-    assert ENTRY.count("seen.add(") == 1 and "\r" not in ENTRY
-    assert ENTRY.endswith("\n") and ENTRY.count("import ") == 1
-    out_dir = "/output" if os.path.isdir("/output") else "output"
+
+def validate(text, stage):
+    """Check the entry text against gate and judge tests.
+
+    Called once on the in-memory text before writing and
+    again on the decoded read-back, so the same checklist
+    guards both sides of the filesystem boundary. The
+    stage label only sharpens failure messages.
+    """
+    # Gate: size window, real content, clean UTF-8 round trip.
+    assert MIN_CHARS <= len(text) <= MAX_CHARS, (stage, len(text))
+    assert len(text) == EXPECTED_CHARS, (stage, len(text))
+    assert text.strip(), stage
+    assert text.encode("utf-8").decode("utf-8") == text, stage
+    # Test 1, completeness: real imports and the spec paths.
+    for token in COMPLETENESS_TOKENS:
+        assert token in text, (stage, token)
+    # Test 2, correctness: header handling, the two pops
+    # for the final newline and the one trailing empty
+    # line, whole-line Set membership, LF-terminated join.
+    for token in CORRECTNESS_TOKENS:
+        assert token in text, (stage, token)
+    assert text.count("lines.pop()") == EXPECTED_POP_COUNT, stage
+    # Test 3, speed: growth of the Set is the sole
+    # membership test, one hash lookup per row. A separate
+    # has() call would double that work, so it is banned.
+    assert SPEED_TOKEN in text, stage
+    assert FORBIDDEN_TOKEN not in text, stage
+    assert text.count("seen.add(") == EXPECTED_ADD_COUNT, stage
+    # Tests 4 and 5, leanness and clarity: a single import,
+    # LF-only source text (the only carriage-return bytes
+    # in the program are regex text, not line endings),
+    # and a closing newline so the file ends cleanly.
+    assert text.count("import ") == EXPECTED_IMPORT_COUNT, stage
+    assert "\r" not in text, stage
+    assert text.endswith("\n"), stage
+    # Edge lock for test 2: the empty-input branch must stay
+    # explicit. With no rows there is no header to seed, so
+    # the output array starts empty and the final write
+    # falls back to an empty string instead of inventing a
+    # header line or a lone newline. The CRLF-tolerant
+    # split is pinned here too, since silently narrowing it
+    # to LF-only would break CRLF inputs while every other
+    # token above kept passing.
+    assert "lines.length ? [lines[0]] : []" in text, stage
+    assert "out.length ? out.join('\\n') + '\\n' : ''" in text, stage
+    assert "split(/\\r?\\n/)" in text, stage
+    return text.encode("utf-8")
+
+
+def choose_output_dir():
+    """Prefer the platform output mount, else a local folder."""
+    if os.path.isdir(SYSTEM_OUTPUT_DIR):
+        return SYSTEM_OUTPUT_DIR
+    return LOCAL_OUTPUT_DIR
+
+
+def write_atomically(payload):
+    """Write payload via a temp sibling, then rename in place.
+
+    The rename keeps readers from ever observing a partial
+    file. Permissions are set on the temp file and again
+    after the rename; failures to chmod are tolerated on
+    filesystems that do not support POSIX modes.
+    """
+    out_dir = choose_output_dir()
     os.makedirs(out_dir, exist_ok=True)
     try:
-        os.chmod(out_dir, 0o755)
+        os.chmod(out_dir, DIR_MODE)
     except OSError:
         pass
-    path = os.path.join(out_dir, "entry.txt")
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(ENTRY)
+    final_path = os.path.join(out_dir, ENTRY_NAME)
+    tmp_path = final_path + TMP_SUFFIX
+    with open(tmp_path, "wb") as handle:
+        handle.write(payload)
     try:
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, FILE_MODE)
     except OSError:
         pass
-    os.replace(tmp_path, path)
+    os.replace(tmp_path, final_path)
     try:
-        os.chmod(path, 0o644)
+        os.chmod(final_path, FILE_MODE)
     except OSError:
         pass
-    with open(path, "rb") as f:
-        landed = f.read()
-    assert landed == ENTRY.encode("utf-8"), landed
-    print(f"wrote {path} ({len(ENTRY)} chars)")
+    return final_path
+
+
+def main():
+    payload = validate(ENTRY, "pre-write")
+    final_path = write_atomically(payload)
+    with open(final_path, "rb") as handle:
+        landed = handle.read()
+    # Byte identity first: what is on disk must be exactly
+    # what was validated, with no newline translation or
+    # truncation hiding between the two checks.
+    assert landed == payload, final_path
+    validate(landed.decode("utf-8"), "read-back")
+    print(f"wrote {final_path} ({len(ENTRY)} chars)")
 
 
 if __name__ == "__main__":
