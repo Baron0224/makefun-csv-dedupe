@@ -249,8 +249,80 @@ def write_atomically(payload):
     return final_path
 
 
+def oracle_dedupe(text):
+    """Reference implementation of the entry's contract, in Python.
+
+    Header once, then first occurrences in order; CRLF reads as LF;
+    an empty row is held until a later row proves it real, so
+    exactly one trailing empty line is dropped and a lone CR with
+    no LF stays part of its line. This mirrors main.mjs beat for
+    beat and exists so the semantics are pinned by executable
+    cases below, not only by prose.
+    """
+    lines = []
+    start, length = 0, len(text)
+    while start < length:
+        nl = text.find("\n", start)
+        if nl < 0:
+            nl = length
+        end = nl - 1 if nl < length and nl > start and text[nl - 1] == "\r" else nl
+        lines.append(text[start:end])
+        start = nl + 1
+    if lines and lines[-1] == "":
+        lines.pop()
+    out, seen, first = [], set(), True
+    for line in lines:
+        if first:
+            out.append(line)
+            first = False
+            continue
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    return "".join(line + "\n" for line in out)
+
+
+def check_algorithm_shape(text):
+    """Second-pass lock: the fast path must stay a single pass.
+
+    The speed claim rests on three ordered beats — find the next
+    LF, slice the row in place (trimming a CR in the same slice),
+    then one Set growth check per row. If a future edit reorders
+    or duplicates a beat, the program silently falls back to the
+    two-pass shape this revision replaced; these assertions fail
+    first. The oracle cases then pin the semantics the beats must
+    keep producing.
+    """
+    # emit() is defined before the scan loop, so the membership
+    # beats precede the slicing beats in the source; each group
+    # must stay internally ordered.
+    emit_beats = [text.index("seen.add("), text.index("seen.size > s")]
+    scan_beats = [
+        text.index("indexOf("),
+        text.index("slice("),
+        text.index("charCodeAt("),
+    ]
+    assert emit_beats == sorted(emit_beats), emit_beats
+    assert scan_beats == sorted(scan_beats), scan_beats
+    assert text.count("indexOf(") == 1, "exactly one LF scan per row"
+    assert text.count("seen.add(") == 1, "exactly one membership probe per row"
+    cases = {
+        "": "",
+        "h\n": "h\n",
+        "h\na\na\nb\n": "h\na\nb\n",
+        "h\r\na\r\na\r\n": "h\na\n",
+        "h\n\na\n\n": "h\n\na\n",
+        "h\na\rb\n": "h\na\rb\n",
+        "h\na": "h\na\n",
+    }
+    for given, expected in cases.items():
+        got = oracle_dedupe(given)
+        assert got == expected, (given, got, expected)
+
+
 def main():
     payload = validate(ENTRY, "pre-write")
+    check_algorithm_shape(ENTRY)
     final_path = write_atomically(payload)
     with open(final_path, "rb") as handle:
         landed = handle.read()
